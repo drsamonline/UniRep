@@ -5,9 +5,13 @@
 [![Live demo](https://img.shields.io/badge/demo-unirep-2f6f8f)](https://drsamonline.github.io/UniRep/app/)
 [![Runs offline](https://img.shields.io/badge/runs-offline-22c55e)](#run-it-locally)
 
-
 # Universal Index Repertory
 
+<!-- visual:start -->
+<p align="center">
+  <img src="assets/readme/card.svg" alt="UniRep — Universal index over the classical homoeopathic repertories — one search surface across several books. Policy documents here; the app runs on Replit." width="100%">
+</p>
+<!-- visual:end -->
 
 ![Screenshot](docs/shot.png)
 **The repertory, indexed — a single searchable index across the classical repertories.**
