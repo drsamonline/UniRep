@@ -12,8 +12,16 @@ no placeholder text and no invented links.
 
 It is also FTS5-free on purpose. The old database contained an FTS5 virtual table
 (`books_text`), which the WASM SQLite builds used by the app cannot open at all
-("no such module: fts5"), so the offline build could not ship it. Search here is a
-plain indexed table plus LIKE, measured at 21 ms over 74,480 rubrics in sql.js.
+("no such module: fts5"), so the offline build could not ship it.
+
+What replaced it is not `LIKE '%term%'`. A leading wildcard cannot use an index, so
+every keystroke scanned all 74,480 rubric paths and sorted the matches — the 21 ms
+figure was one query on a warm page cache, not a typing experience. The builder now
+writes a **prebuilt inverted index** into the same file: `terms` (one row per token)
+and `postings` (term_id, rubric_id, tf), which is the schema FTS3/FTS4 use and needs
+no virtual table. A prefix search is then one range scan on `terms.token`, and the
+ranking is tf-idf with search-kit's tokeniser and weights (search-kit is in-memory
+only, so its *rules* travel here and its index object does not).
 
 Licensing is not uniform across the source books, so it is not uniform across the
 output either: see unirep_data/DATA-LICENSES.md. A build that includes the
@@ -70,8 +78,27 @@ create table rubrics(
     parent_rubric_id integer references rubrics(rubric_id),
     depth integer not null,
     rubric_text text not null,
-    path_text text not null
+    path_text text not null,
+    -- length of path_text in tokens; the ranking divides by it, and reading it
+    -- here is cheaper than joining the postings table to count
+    token_count integer not null default 0
 );
+-- The inverted index. `terms.token` is unique, so its index serves a prefix
+-- search as a range scan (token >= 'anx' and token < 'anx\uffff'); no FTS5, no
+-- virtual table, opens in sql.js and in expo-sqlite alike.
+create table terms(
+    term_id integer primary key,
+    token text not null unique
+);
+-- WITHOUT ROWID, because the primary key IS the access path: with a rowid table
+-- the same 461,435 rows cost 18.5 MB (table + primary-key index + a rubric index
+-- nothing queries); this costs about 7 MB and the primary-key index is the table.
+create table postings(
+    term_id integer not null references terms(term_id),
+    rubric_id integer not null references rubrics(rubric_id),
+    tf integer not null,
+    primary key(term_id, rubric_id)
+) without rowid;
 create table remedy_rubric_cross(
     remedy_id integer not null references remedies(remedy_id),
     rubric_id integer not null references rubrics(rubric_id),
@@ -88,6 +115,15 @@ INDEXES = [
     "create index idx_cross_rubric on remedy_rubric_cross(rubric_id)",
     "create index idx_cross_remedy on remedy_rubric_cross(remedy_id)",
 ]
+
+# search-kit's tokeniser, character for character: lowercase, everything that is
+# not a letter/digit (or Devanagari/Gujarati) becomes a separator. The app must
+# tokenise a query exactly this way or a token it builds will never match one here.
+TOKEN_RE = re.compile(r"[^a-z0-9\u0900-\u097F\u0A80-\u0AFF]+")
+
+
+def tokenise(text: str) -> list[str]:
+    return [t for t in TOKEN_RE.sub(" ", (text or "").lower()).split() if t]
 
 
 def norm(name: str) -> str:
@@ -124,7 +160,7 @@ def load_book(source: Path, key: str) -> tuple[dict, list[tuple[Path, dict]]]:
     return book, entries
 
 
-def build(source: Path, books: list[str], out: Path) -> dict:
+def build(source: Path, books: list[str], out: Path, skip_index: bool = False) -> dict:
     started = time.time()
     out.parent.mkdir(parents=True, exist_ok=True)
     for stale in (out, out.with_suffix(".db-wal"), out.with_suffix(".db-shm")):
@@ -137,6 +173,9 @@ def build(source: Path, books: list[str], out: Path) -> dict:
     cur.executescript(SCHEMA)
 
     remedy_ids: dict[str, int] = {}
+    term_ids: dict[str, int] = {}
+    posting_rows: list[tuple[int, int, int]] = []
+    token_total = 0
     rubrics = links = grade1 = grade2 = grade3 = ungraded = 0
     chapter_id = book_id = 0
     licence_by_book: dict[str, str] = {}
@@ -193,7 +232,18 @@ def build(source: Path, books: list[str], out: Path) -> dict:
                 depth = len(chain)
                 path_text = " > ".join([title] + list(reversed(chain)) + [text])
 
-                stuffed.append((rubric_pk, chapter_id, parent_pk, depth, text, path_text))
+                tokens = tokenise(path_text)
+                token_total += len(tokens)
+                counts: dict[str, int] = {}
+                for token in tokens:
+                    counts[token] = counts.get(token, 0) + 1
+                for token, tf in counts.items():
+                    tid = term_ids.get(token)
+                    if tid is None:
+                        tid = len(term_ids) + 1
+                        term_ids[token] = tid
+                    posting_rows.append((tid, rubric_pk, tf))
+                stuffed.append((rubric_pk, chapter_id, parent_pk, depth, text, path_text, len(tokens)))
                 for rem in entry.get("remedies", []):
                     name = (rem.get("name") or rem.get("abbrev") or "").strip()
                     if not name:
@@ -215,11 +265,18 @@ def build(source: Path, books: list[str], out: Path) -> dict:
                         (remedy_id_for(name), rubric_pk, grade),
                     )
             cur.executemany(
-                "insert into rubrics(rubric_id, chapter_id, parent_rubric_id, depth, rubric_text, path_text)"
-                " values(?,?,?,?,?,?)",
+                "insert into rubrics(rubric_id, chapter_id, parent_rubric_id, depth, rubric_text, path_text, token_count)"
+                " values(?,?,?,?,?,?,?)",
                 stuffed,
             )
 
+    # The inverted index is written in one pass at the end: term ids are dense and
+    # stable, and executemany over a fresh table is far quicker than inserting
+    # while the rubric rows are still being laid down.
+    if not skip_index:
+        cur.executemany("insert into terms(term_id, token) values(?,?)",
+                        [(tid, token) for token, tid in term_ids.items()])
+        cur.executemany("insert into postings(term_id, rubric_id, tf) values(?,?,?)", posting_rows)
     db.commit()
     for stmt in INDEXES:
         cur.execute(stmt)
@@ -238,9 +295,25 @@ def build(source: Path, books: list[str], out: Path) -> dict:
         "select count(*) from rubrics r left join chapters c using(chapter_id) where c.chapter_id is null"
     ).fetchone()[0]
     integrity = cur.execute("pragma integrity_check").fetchone()[0]
+    terms_count = cur.execute("select count(*) from terms").fetchone()[0]
+    postings_count = cur.execute("select count(*) from postings").fetchone()[0]
+    # a prefix search must return something, or the index is present but useless.
+    # The probe word comes from the data, not from a hard-coded English word, so a
+    # CC0-only or non-English build is not failed by the fixture.
+    sample_token = cur.execute(
+        "select token from terms order by length(token) desc, token limit 1"
+    ).fetchone()
+    probe = (sample_token[0][:3] if sample_token and sample_token[0] else "")
+    prefix_hits = cur.execute(
+        "select count(*) from postings p join terms t using(term_id)"
+        " where t.token >= ? and t.token < ?", (probe, probe + "\uffff")
+    ).fetchone()[0] if probe else 0
 
     counts = {
         "books": cur.execute("select count(*) from books").fetchone()[0],
+        "terms": terms_count,
+        "postings": postings_count,
+        "tokens": token_total,
         "chapters": chapter_count,
         "remedies": len(remedy_ids),
         "rubrics": rubrics,
@@ -260,11 +333,18 @@ def build(source: Path, books: list[str], out: Path) -> dict:
             "fts5_tables": fts,
             "placeholder_rubrics": placeholders,
             "orphan_rubrics": orphans,
+            "index_terms": terms_count,
+            "index_postings": postings_count,
+            "prefix_probe": probe,
+            "prefix_probe_hits": prefix_hits,
         },
         "notes": [
             "Rubric text and remedy links are read from the source; nothing is generated.",
             "Grades are null where the source prints none; they are never defaulted.",
             "No FTS5 virtual table: the file opens in WASM SQLite builds (sql.js, wa-sqlite).",
+            "Search is a prebuilt inverted index (terms + postings), not a LIKE scan:"
+            " a prefix query is one range scan on terms.token.",
+            "Tokeniser and tf-idf weights are search-kit's, so a query tokenises the same way in the app.",
         ],
     }
     db.close()
@@ -280,6 +360,10 @@ def build(source: Path, books: list[str], out: Path) -> dict:
         problems.append(f"{placeholders} placeholder rubrics")
     if orphans:
         problems.append(f"{orphans} rubrics without a chapter")
+    if not skip_index and postings_count == 0:
+        problems.append("the inverted index is empty")
+    if not skip_index and prefix_hits == 0:
+        problems.append(f"the prefix probe ({probe!r}) found nothing — the index cannot be searched")
     report["ok"] = not problems
     if problems:
         report["problems"] = problems
@@ -292,6 +376,8 @@ def main() -> int:
                     help="checkout of homoeopathic-materia-medica-repertory-json")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help=f"output database (default: {DEFAULT_OUT})")
     ap.add_argument("--books", nargs="+", help="source book folders to include")
+    ap.add_argument("--skip-index", action="store_true",
+                    help="build without the inverted index (smaller file, LIKE-speed search)")
     ap.add_argument("--cc0-only", action="store_true",
                     help="build from CC0 books only, excluding the GPL v3 repertory")
     args = ap.parse_args()
@@ -300,7 +386,7 @@ def main() -> int:
         raise SystemExit(f"source directory not found: {args.source_dir}")
 
     books = args.books or (CC0_BOOKS if args.cc0_only else GPL_BOOKS + CC0_BOOKS)
-    report = build(args.source_dir, books, args.out)
+    report = build(args.source_dir, books, args.out, skip_index=args.skip_index)
 
     report_path = args.out.with_name("unirep_core.validation.json")
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -1,7 +1,7 @@
 <div align="center">
 
 [![Licence: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/licence-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.0.0-6d8cff)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.1.0-6d8cff)](VERSION)
 [![Live demo](https://img.shields.io/badge/demo-unirep-2f6f8f)](https://drsamonline.github.io/UniRep/app/)
 [![Runs offline](https://img.shields.io/badge/runs-offline-22c55e)](#run-it-locally)
 
@@ -70,6 +70,13 @@ The searchable core is a SQLite database built from the converted repertory JSON
 [drsamonline/homoeopathic-materia-medica-repertory-json](https://github.com/drsamonline/homoeopathic-materia-medica-repertory-json):
 real rubric text, real remedy links, grades only where the source prints them, and no FTS5
 table (so the file opens in the WASM SQLite the offline build uses).
+
+Search does not scan. The builder writes a **prebuilt inverted index** into the same file —
+`terms(token)` and `postings(term_id, rubric_id, tf)`, the schema FTS3/FTS4 use, with no
+virtual table — so a prefix is one range scan on `terms.token` and ranking is tf-idf. Until
+v1.1 it was `LIKE '%term%'`, which cannot use an index: every keystroke scanned all 74,480
+rubric paths and sorted the matches. The tokeniser and the weights are
+[search-kit](https://github.com/drsamonline/search-kit)'s.
 
 ```sh
 python3 scripts/build_core_db.py --source-dir ../hmr-json            # GPL-3.0 data

@@ -1,6 +1,17 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { CoreSearchResult } from "@/types";
 import type { Database } from "sql.js";
+import {
+  HAS_INDEX_SQL,
+  MAX_POSTINGS_PER_TERM,
+  RUBRIC_SQL,
+  TERM_SQL,
+  inRankOrder,
+  queryTerms,
+  rangeFor,
+  rankPostings,
+  type PostingRow,
+} from "@/lib/rubricSearch";
 
 export interface CoreDatabaseState {
   ready: boolean;
@@ -33,6 +44,39 @@ function sanitize(query: string): string {
     .replace(/[%_\\]/g, " ")
     .replace(/[^\p{L}\p{N} ]/gu, " ")
     .replace(/\s+/g, " ");
+}
+
+/**
+ * The pre-v1.1 path, kept for one reason: a reader may still have a core database
+ * built by an older `build_core_db.py`, which has no `terms` table. It scans, it is
+ * slow, and it is reached only when the index is genuinely absent.
+ */
+function likeScan(db: Database, term: string): CoreSearchResult[] {
+  if (!term) return [];
+  const statement = db.prepare(
+    `SELECT c.title, r.rubric_id, r.path_text
+       FROM rubrics r
+       JOIN chapters c ON c.chapter_id = r.chapter_id
+      WHERE r.path_text LIKE ?
+      ORDER BY length(r.path_text), r.rubric_id
+      LIMIT 25`,
+  );
+  try {
+    statement.bind([`%${term}%`]);
+    const rows: CoreSearchResult[] = [];
+    while (statement.step()) {
+      const row = statement.getAsObject() as { title: string; rubric_id: number; path_text: string };
+      rows.push({
+        bookKey: row.title,
+        edition: "UniRep",
+        paragraphNumber: Number(row.rubric_id),
+        content: row.path_text,
+      });
+    }
+    return rows;
+  } finally {
+    statement.free();
+  }
 }
 
 export function CoreDatabaseProvider({ children }: { children: React.ReactNode }) {
@@ -86,30 +130,46 @@ export function CoreDatabaseProvider({ children }: { children: React.ReactNode }
 
   const search = useCallback(async (query: string) => {
     const db = dbRef.current;
-    const term = sanitize(query);
-    if (!db || !term) return [];
+    const terms = queryTerms(query);
+    if (!db || !terms.length) return [];
     try {
-      const statement = db.prepare(
-        `SELECT c.title, r.rubric_id, r.path_text
-           FROM rubrics r
-           JOIN chapters c ON c.chapter_id = r.chapter_id
-          WHERE r.path_text LIKE ?
-          ORDER BY length(r.path_text), r.rubric_id
-          LIMIT 25`,
-      );
-      statement.bind([`%${term}%`]);
-      const rows: CoreSearchResult[] = [];
-      while (statement.step()) {
-        const row = statement.getAsObject() as { title: string; rubric_id: number; path_text: string };
-        rows.push({
-          bookKey: row.title,
+      const total = Number(db.exec("SELECT COUNT(*) FROM rubrics")[0]?.values?.[0]?.[0] ?? 0);
+      const indexed = Number(db.exec(HAS_INDEX_SQL)[0]?.values?.[0]?.[0] ?? 0) > 0;
+      if (!indexed) return likeScan(db, sanitize(query));
+      const rows: PostingRow[] = [];
+      const statement = db.prepare(TERM_SQL);
+      try {
+        for (const term of terms) {
+          const [lo, hi] = rangeFor(term);
+          statement.bind([lo, hi, MAX_POSTINGS_PER_TERM]);
+          while (statement.step()) {
+            const row = statement.getAsObject() as unknown as PostingRow;
+            rows.push({ rubric_id: Number(row.rubric_id), token: String(row.token), tf: Number(row.tf), token_count: Number(row.token_count) });
+          }
+          statement.reset();
+        }
+      } finally {
+        statement.free();
+      }
+      const ranked = rankPostings(rows, total, 25, terms);
+      if (!ranked.length) return [];
+      const fetch = db.prepare(RUBRIC_SQL(ranked.length));
+      try {
+        fetch.bind(ranked.map((r) => r.rubricId));
+        const found: { chapter: string; rubric_id: number; path_text: string }[] = [];
+        while (fetch.step()) {
+          const row = fetch.getAsObject() as { chapter: string; rubric_id: number; path_text: string };
+          found.push({ chapter: row.chapter, rubric_id: Number(row.rubric_id), path_text: row.path_text });
+        }
+        return inRankOrder(found, ranked).map((row) => ({
+          bookKey: row.chapter,
           edition: "UniRep",
           paragraphNumber: Number(row.rubric_id),
           content: row.path_text,
-        });
+        }));
+      } finally {
+        fetch.free();
       }
-      statement.free();
-      return rows;
     } catch {
       return [];
     }

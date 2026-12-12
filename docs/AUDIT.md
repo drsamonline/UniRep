@@ -40,6 +40,10 @@ the command, not by reading the code.
 | Core build (full) | `build_core_db.py --source-dir <json>` | 4 books · 266,602 rubrics · 1,330,435 links · 105 MB · `ok: true` |
 | Core build (shipped) | `--books repertorium-publicum-2008` | 74,480 rubrics · 735,460 links · 46 MB · all graded · `ok: true` |
 | Core in WASM SQLite | sql.js on the generated file | opens 167 ms, 0 FTS objects, 0 placeholder rubrics |
+| Inverted index (v1.1) | `python3 scripts/test_search_index.py` | builds a fixture core, runs the app's own `TERM_SQL`/`RUBRIC_SQL`: index populated, prefix `anx` reaches anxiety+anxious, tokeniser identical in Python and TypeScript, ranking matches |
+| Index size (shipped build) | `--books repertorium-publicum-2008`, with and without `--skip-index` | **46.3 MB → 51.7 MB** (+5.4 MB, +12%): 5,652 terms, 461,435 postings, 5.3 s build. `postings` is `WITHOUT ROWID`, which is what keeps it at 5.4 MB instead of 18.5 MB |
+| Search speed (shipped build) | same file, `sqlite3` in Python, median of 7, warm | `anxiety` **8.39 ms → 0.21 ms**; `thirst` 8.20 → 0.07 ms; `burning pain` 6.19 ms (0 rows) → 3.44 ms (5,948 postings) |
+| Multi-word queries | before: `LIKE '%burning pain%'` | **0 rows** — LIKE needs the words adjacent. After: 5,704 candidate rubrics, ranked, top hit `Abdomen > Abdomen > pain > burning` |
 | APK build | — | **not run** (workflow added, first run outstanding) |
 | Desktop build | GitHub Actions run 43821599916 | **both platforms built**: Windows NSIS 17.4 MB, Linux AppImage+deb 111.1 MB |
 | Native app | — | **not run** (no emulator/device here) |
@@ -79,6 +83,7 @@ the command, not by reading the code.
 |---|---|---|
 | Pages is published from Actions | — | **live**: `https://drsamonline.github.io/UniRep/` (landing) and `/UniRep/app/` (demo). Verified after deploy: bundle 200 (3.0 MB), `unirep_core.db` 200, `sql-wasm-browser.wasm` 200, app renders and `anxiety` returns 25 rubrics, header `669 CORE` |
 | GitHub topics and About link | low | **Confirmed blocked**: the workflow token is refused (403, "Resource not accessible by integration"), so the About website still shows the old hosted-IDE URL and the topics are the old five. A signed-in owner sets them in About |
+| Search index adds rows | low | The index is one `postings` row per (token, rubric): roughly 10–15 per rubric on the shipped build. It is the price of not scanning; `--skip-index` still builds a database without it, and the app falls back to the old scan when `terms` is absent |
 | Web build loads 44 MB first | low | The browser fetches the whole core before searching (measured: 25 hits, ~9 s from cold on this VM). A page-level index would cut that; the data is cached after the first load |
 | Desktop installers are unsigned | low | Both platforms build in CI; Windows SmartScreen and `apt` warn until code-signing and a repository key exist |
 | APK workflow never run | medium | Debug-signed; a release APK needs a signing key or EAS with `EXPO_TOKEN` |
