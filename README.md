@@ -9,7 +9,7 @@
 
 <!-- visual:start -->
 <p align="center">
-  <img src="assets/readme/card.svg" alt="UniRep — Universal index over the classical homoeopathic repertories — one search surface across several books. Policy documents here; the app runs on Replit." width="100%">
+  <img src="assets/readme/card.svg" alt="UniRep: Universal index over the classical homoeopathic repertories - one search surface across several books. Policy documents here; the app runs on Replit." width="100%">
 </p>
 <!-- visual:end -->
 
